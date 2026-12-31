@@ -1,58 +1,125 @@
 name: ci
 
-on: [ push, pull_request ]
+on: push
+
+env:
+  # pip installs (flake8, mypy, pytest, coveralls and install.py's requirements) resolve as of the code's date
+  PIP_UPLOADED_PRIOR_TO: '2025-08-01T08:23:05Z'
 
 jobs:
- lint:
-  runs-on: ubuntu-latest
-  steps:
-  - name: Checkout
-    uses: actions/checkout@v4
-  - name: Set up Python 3.12
-    uses: actions/setup-python@v5
-    with:
-     python-version: '3.12'
-  - run: pip install flake8
-  - run: pip install flake8-import-order
-  - run: pip install mypy
-  - run: flake8 facefusion.py install.py
-  - run: flake8 facefusion tests
-  - run: mypy facefusion.py install.py
-  - run: mypy facefusion tests
- test:
-  strategy:
-   matrix:
-    os: [ macos-latest, ubuntu-latest, windows-latest ]
-  runs-on: ${{ matrix.os }}
-  steps:
-  - name: Checkout
-    uses: actions/checkout@v4
-  - name: Set up FFmpeg
-    uses: AnimMouse/setup-ffmpeg@v1
-  - name: Set up Python 3.12
-    uses: actions/setup-python@v5
-    with:
-     python-version: '3.12'
-  - run: python install.py --onnxruntime default --skip-conda
-  - run: pip install pytest
-  - run: pytest
- report:
-  needs: test
-  runs-on: ubuntu-latest
-  steps:
-  - name: Checkout
-    uses: actions/checkout@v4
-  - name: Set up FFmpeg
-    uses: FedericoCarboni/setup-ffmpeg@v3
-  - name: Set up Python 3.12
-    uses: actions/setup-python@v5
-    with:
-     python-version: '3.12'
-  - run: python install.py --onnxruntime default --skip-conda
-  - run: pip install coveralls
-  - run: pip install pytest
-  - run: pip install pytest-cov
-  - run: pytest tests --cov facefusion
-  - run: coveralls --service github
-    env:
-     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  lint:
+    runs-on: ubuntu-24.04 # ubuntu-latest at the code's date (it is now 26.04)
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: 3.12.11   # 3.12 patch release of the code's date
+    - name: Upgrade pip
+      # the bundled pip predates PIP_UPLOADED_PRIOR_TO support; a current pip applies the date limit to the installs below
+      run: python -m pip install --upgrade pip
+    - run: pip install flake8
+    - run: pip install flake8-import-order
+    - run: pip install mypy
+    - run: flake8 facefusion.py install.py
+    - run: flake8 facefusion tests
+    - run: mypy facefusion.py install.py
+    - run: mypy facefusion tests
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    # keep the matrix names; run each on the image that name meant at the code's date (macos-14 is retired, so macos-15)
+    runs-on: ${{ 
+      fromJSON('{"ubuntu-latest":"ubuntu-24.04","macos-latest":"macos-15","windows-latest":"windows-2022"}')[matrix.os]
+      }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Set up FFmpeg
+      shell: bash
+      run: |
+        # setup-ffmpeg now downloads today's FFmpeg (9.x removed the -vsync option facefusion uses) and its macOS site
+        # (osxexperts.net) is gone: install the FFmpeg 7.1 build of the code's date, with the same encoders (libwebp included).
+        # Linux/Windows: the BtbN build setup-ffmpeg used, from BtbN's kept release of that month; macOS: a static build of it
+        f="$RUNNER_TEMP/ffmpeg"; mkdir -p "$f"; cd "$RUNNER_TEMP"
+        case "$RUNNER_OS" in
+          Linux)
+            curl -fsSL -o ff.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-07-31-14-15/ffmpeg-n7.1.1-56-gc2184b65d2-linux64-gpl-7.1.tar.xz"
+            echo "bc649264593c5003ab582093f510fb2e6c5a4434667b4c1bc251959b26e99150  ff.tar.xz" | sha256sum -c -
+            tar -xJf ff.tar.xz -C "$f" --strip-components 2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' ;;
+          Windows)
+            curl -fsSL -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-07-31-14-15/ffmpeg-n7.1.1-56-gc2184b65d2-win64-gpl-7.1.zip"
+            echo "67ce990612073a1aaa6672776f038f48221002f05d8ee0f579d09e142f8446de  ff.zip" | sha256sum -c -
+            # Git Bash on the Windows runner has no unzip
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'ff.zip' -DestinationPath 'ff-extracted' -Force"
+            find ff-extracted -type f \( -iname 'ffmpeg.exe' -o -iname 'ffprobe.exe' \) -exec cp {} "$f/" \; ;;
+          macOS)
+            curl -fsSL -o ffmpeg.zip "https://ffmpeg.martin-riedl.de/download/macos/arm64/1741000090_7.1.1/ffmpeg.zip"
+            curl -fsSL -o ffprobe.zip "https://ffmpeg.martin-riedl.de/download/macos/arm64/1741000090_7.1.1/ffprobe.zip"
+            echo "e18c39a330ad783c33d6d7b47784e82a42f8acdbb497a1f73550f1bc0e830d44  ffmpeg.zip" | shasum -a 256 -c -
+            echo "4eeb4644703bed221eec72107fbe2cc1e1180a3605c53136866cf43886d0499a  ffprobe.zip" | shasum -a 256 -c -
+            unzip -q -o ffmpeg.zip -d "$f"; unzip -q -o ffprobe.zip -d "$f" ;;
+        esac
+        echo "$f" >> "$GITHUB_PATH"
+        "$f/ffmpeg" -hide_banner -encoders | grep -q libwebp
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        # 3.12 patch release of the code's date (3.12.11+ have no macOS/Windows builds; there it was 3.12.10)
+        python-version: ${{ runner.os == 'Linux' && '3.12.11' || '3.12.10' }}
+    - name: Upgrade pip
+      # the bundled pip predates PIP_UPLOADED_PRIOR_TO support; a current pip applies the date limit to the installs below
+      run: python -m pip install --upgrade pip
+    - run: python install.py --onnxruntime default --skip-conda
+    - run: pip install pytest
+    - run: pytest
+  report:
+    needs: test
+    runs-on: ubuntu-24.04 # ubuntu-latest at the code's date (it is now 26.04)
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Set up FFmpeg
+      shell: bash
+      run: |
+        # setup-ffmpeg now downloads today's FFmpeg (9.x removed the -vsync option facefusion uses) and its macOS site
+        # (osxexperts.net) is gone: install the FFmpeg 7.1 build of the code's date, with the same encoders (libwebp included).
+        # Linux/Windows: the BtbN build setup-ffmpeg used, from BtbN's kept release of that month; macOS: a static build of it
+        f="$RUNNER_TEMP/ffmpeg"; mkdir -p "$f"; cd "$RUNNER_TEMP"
+        case "$RUNNER_OS" in
+          Linux)
+            curl -fsSL -o ff.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-07-31-14-15/ffmpeg-n7.1.1-56-gc2184b65d2-linux64-gpl-7.1.tar.xz"
+            echo "bc649264593c5003ab582093f510fb2e6c5a4434667b4c1bc251959b26e99150  ff.tar.xz" | sha256sum -c -
+            tar -xJf ff.tar.xz -C "$f" --strip-components 2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' ;;
+          Windows)
+            curl -fsSL -o ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2025-07-31-14-15/ffmpeg-n7.1.1-56-gc2184b65d2-win64-gpl-7.1.zip"
+            echo "67ce990612073a1aaa6672776f038f48221002f05d8ee0f579d09e142f8446de  ff.zip" | sha256sum -c -
+            # Git Bash on the Windows runner has no unzip
+            powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'ff.zip' -DestinationPath 'ff-extracted' -Force"
+            find ff-extracted -type f \( -iname 'ffmpeg.exe' -o -iname 'ffprobe.exe' \) -exec cp {} "$f/" \; ;;
+          macOS)
+            curl -fsSL -o ffmpeg.zip "https://ffmpeg.martin-riedl.de/download/macos/arm64/1741000090_7.1.1/ffmpeg.zip"
+            curl -fsSL -o ffprobe.zip "https://ffmpeg.martin-riedl.de/download/macos/arm64/1741000090_7.1.1/ffprobe.zip"
+            echo "e18c39a330ad783c33d6d7b47784e82a42f8acdbb497a1f73550f1bc0e830d44  ffmpeg.zip" | shasum -a 256 -c -
+            echo "4eeb4644703bed221eec72107fbe2cc1e1180a3605c53136866cf43886d0499a  ffprobe.zip" | shasum -a 256 -c -
+            unzip -q -o ffmpeg.zip -d "$f"; unzip -q -o ffprobe.zip -d "$f" ;;
+        esac
+        echo "$f" >> "$GITHUB_PATH"
+        "$f/ffmpeg" -hide_banner -encoders | grep -q libwebp
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: 3.12.11   # 3.12 patch release of the code's date
+    - name: Upgrade pip
+      # the bundled pip predates PIP_UPLOADED_PRIOR_TO support; a current pip applies the date limit to the installs below
+      run: python -m pip install --upgrade pip
+    - run: python install.py --onnxruntime default --skip-conda
+    - run: pip install coveralls
+    - run: pip install pytest
+    - run: pip install pytest-cov
+    - run: pytest tests --cov facefusion
+    - run: coveralls --service github
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
